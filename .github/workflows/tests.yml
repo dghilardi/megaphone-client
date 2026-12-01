@@ -30,4 +30,4 @@ jobs:
         toolchain: stable
 
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --locked --all-features --verbose
