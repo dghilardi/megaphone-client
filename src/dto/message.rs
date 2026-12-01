@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
-use rand::Rng;
-use rand::distributions::Alphanumeric;
+use rand::RngExt;
+use rand::distr::Alphanumeric;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -21,7 +21,7 @@ impl EventDto {
     ) -> Self {
         Self {
             stream_id,
-            event_id: rand::thread_rng()
+            event_id: rand::rng()
                 .sample_iter(&Alphanumeric)
                 .take(23)
                 .map(char::from)

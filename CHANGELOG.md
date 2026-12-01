@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.5] 2026-12-01
+
+### Changed
+
+- Update Rust dependencies and exercise the optional client in CI.
+
 ## [0.10.4] 2024-04-21
 ### Fixed
 - Fix optional dependencies for client feature
