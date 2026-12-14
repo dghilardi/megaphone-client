@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.7] 2026-12-14
+
 ### Fixed
 
 - Assemble NDJSON records across HTTP frames, including split UTF-8 characters.
