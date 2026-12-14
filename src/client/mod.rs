@@ -1,58 +1,70 @@
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures::Stream;
-use futures::stream::StreamExt;
-use http_body_util::Empty;
-use hyper::body::Body;
-use hyper::Uri;
+use futures::{Stream, StreamExt};
+use http_body_util::{BodyExt, Empty};
+use hyper::{StatusCode, Uri};
 use hyper_tls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::RwLock;
-use tokio::task::JoinHandle;
+use tokio::sync::{watch, Mutex};
 
 use crate::client::error::{DelayedResponseError, Error};
 use crate::client::model::StreamSpec;
 use crate::client::utils::circular_buffer::CircularBuffer;
 use crate::dto::message::EventDto;
 
-mod utils;
 mod error;
 pub mod model;
+mod utils;
+
+const MAX_RETRIES: u32 = 3;
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 struct StreamSubscription {
-    channel_address: String,
     stream_id: String,
     tx: UnboundedSender<EventDto>,
 }
 
+struct ChannelReader {
+    channel: Arc<str>,
+    subscriptions: Vec<StreamSubscription>,
+    changed: watch::Sender<()>,
+}
+
+struct PollingState {
+    reader: Option<ChannelReader>,
+    event_ids: CircularBuffer<String>,
+}
+
 pub struct MegaphoneClient {
-    url: Arc<RwLock<String>>,
-    channel_address: Arc<RwLock<Option<String>>>,
-    event_buffer: Arc<RwLock<CircularBuffer<String>>>,
-    subscriptions: Arc<RwLock<Vec<StreamSubscription>>>,
+    url: String,
+    state: Arc<Mutex<PollingState>>,
 }
 
 impl MegaphoneClient {
     pub fn new(url: &str, buf_len: usize) -> Self {
         Self {
-            url: Arc::new(RwLock::new(String::from(url))),
-            channel_address: Arc::new(Default::default()),
-            event_buffer: Arc::new(RwLock::new(CircularBuffer::new(buf_len))),
-            subscriptions: Arc::new(RwLock::new(Vec::new())),
+            url: url.to_owned(),
+            state: Arc::new(Mutex::new(PollingState {
+                reader: None,
+                event_ids: CircularBuffer::new(buf_len),
+            })),
         }
     }
 
-    pub async fn new_unbounded_stream<Initializer, InitErr, Fut, Message>(&mut self, initializer: Initializer) -> Result<impl Stream<Item=Result<Message, serde_json::error::Error>>, InitErr>
-        where
-            Initializer: Fn(Option<String>) -> Fut,
-            InitErr: From<Error>,
-            Fut: Future<Output=Result<StreamSpec, InitErr>>,
-            Message: DeserializeOwned,
+    pub async fn new_unbounded_stream<Initializer, InitErr, Fut, Message>(
+        &mut self,
+        initializer: Initializer,
+    ) -> Result<impl Stream<Item = Result<Message, serde_json::error::Error>>, InitErr>
+    where
+        Initializer: Fn(Option<String>) -> Fut,
+        InitErr: From<Error>,
+        Fut: Future<Output = Result<StreamSpec, InitErr>>,
+        Message: DeserializeOwned,
     {
         let rx = self.initialize_stream(initializer).await?;
         let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
@@ -60,127 +72,225 @@ impl MegaphoneClient {
         Ok(stream)
     }
 
-    pub async fn delayed_response<Initializer, InitErr, Fut, Message>(&mut self, initializer: Initializer) -> Result<Message, DelayedResponseError>
-        where
-            Initializer: Fn(Option<String>) -> Fut,
-            InitErr: From<Error> + ToString,
-            Fut: Future<Output=Result<StreamSpec, InitErr>>,
-            Message: DeserializeOwned,
+    pub async fn delayed_response<Initializer, InitErr, Fut, Message>(
+        &mut self,
+        initializer: Initializer,
+    ) -> Result<Message, DelayedResponseError>
+    where
+        Initializer: Fn(Option<String>) -> Fut,
+        InitErr: From<Error> + ToString,
+        Fut: Future<Output = Result<StreamSpec, InitErr>>,
+        Message: DeserializeOwned,
     {
-        let mut rx = self.initialize_stream(initializer).await
+        let mut rx = self
+            .initialize_stream(initializer)
+            .await
             .map_err(|err| DelayedResponseError::InitializationError(err.to_string()))?;
 
-        let event = rx.recv().await
+        let event = rx
+            .recv()
+            .await
             .ok_or(DelayedResponseError::MissingResponse)?;
 
         serde_json::from_value(event.body)
             .map_err(|err| DelayedResponseError::DeserializationError(err.to_string()))
     }
 
-
-    async fn initialize_stream<Initializer, InitErr, Fut>(&mut self, initializer: Initializer) -> Result<UnboundedReceiver<EventDto>, InitErr>
-        where
-            Initializer: Fn(Option<String>) -> Fut,
-            InitErr: From<Error>,
-            Fut: Future<Output=Result<StreamSpec, InitErr>>,
+    async fn initialize_stream<Initializer, InitErr, Fut>(
+        &mut self,
+        initializer: Initializer,
+    ) -> Result<UnboundedReceiver<EventDto>, InitErr>
+    where
+        Initializer: Fn(Option<String>) -> Fut,
+        InitErr: From<Error>,
+        Fut: Future<Output = Result<StreamSpec, InitErr>>,
     {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<EventDto>();
+        let previous = self
+            .state
+            .lock()
+            .await
+            .reader
+            .as_ref()
+            .map(|reader| reader.channel.to_string());
+        let spec = initializer(previous).await?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscriptions = spec
+            .streams
+            .into_iter()
+            .map(|stream_id| StreamSubscription {
+                stream_id,
+                tx: tx.clone(),
+            });
+        let mut state = self.state.lock().await;
+
+        if let Some(reader) = state
+            .reader
+            .as_mut()
+            .filter(|reader| reader.channel.as_ref() == spec.channel)
         {
-            let url_guard = self.url.read().await;
-            let mut channel_guard = self.channel_address.write().await;
-            let mut subscriptions_guard = self.subscriptions.write().await;
-            let channel_spec = initializer(channel_guard.clone()).await?;
-            for stream_id in channel_spec.streams {
-                subscriptions_guard.push(StreamSubscription {
-                    channel_address: channel_spec.channel.clone(),
-                    stream_id,
-                    tx: tx.clone(),
-                });
-            }
-            if channel_guard.as_ref().map(|old_chan| old_chan.ne(&channel_spec.channel)).unwrap_or(true) {
-                *channel_guard = Some(channel_spec.channel);
-                drop(subscriptions_guard);
-                drop(channel_guard);
-                Self::spawn_reader(url_guard.as_str(), self.channel_address.clone(), self.event_buffer.clone(), self.subscriptions.clone()).await?;
-            }
+            reader.subscriptions.extend(subscriptions);
+            reader.changed.send_replace(());
+            return Ok(rx);
         }
+
+        let url = format!("{}/{}", self.url.trim_end_matches('/'), spec.channel);
+        let uri = url.parse().map_err(|_| Error::InvalidUrl { url })?;
+        let channel: Arc<str> = spec.channel.into();
+        let (changed, updates) = watch::channel(());
+        state.reader = Some(ChannelReader {
+            channel: channel.clone(),
+            subscriptions: subscriptions.collect(),
+            changed,
+        });
+        let state = self.state.clone();
+
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = Self::poll(uri, &state, &channel) => {}
+                _ = Self::stop_when_unused(&state, &channel, updates) => {}
+            }
+            let mut state = state.lock().await;
+            if state
+                .reader
+                .as_ref()
+                .is_some_and(|reader| Arc::ptr_eq(&reader.channel, &channel))
+            {
+                state.reader = None;
+            }
+        });
         Ok(rx)
     }
 
-    async fn spawn_reader(
-        url: &str,
-        consumer_address: Arc<RwLock<Option<String>>>,
-        event_buffer: Arc<RwLock<CircularBuffer<String>>>,
-        subscriptions: Arc<RwLock<Vec<StreamSubscription>>>,
-    ) -> Result<JoinHandle<()>, Error> {
-        let consumer_address_guard = consumer_address.read().await;
-        let current_consumer_address = consumer_address_guard.clone().expect("channel-id is not defined");
-        drop(consumer_address_guard);
-
-        let read_uri: Uri = {
-            let url = format!("{}/{}", url.trim_matches('/'), current_consumer_address);
-            url
-                .parse()
-                .map_err(|_err| Error::InvalidUrl { url })?
-        };
-        let handle = tokio::spawn(async move {
-            loop {
-                let connector = HttpsConnector::new();
-                let client = Client::builder(TokioExecutor::new()).build::<_, Empty<bytes::Bytes>>(connector);
-
-                let mut resp = match client.get(read_uri.clone()).await {
-                    Ok(resp) => resp,
-                    Err(err) => {
-                        log::warn!("Error reading channel - {err}");
-                        break;
-                    }
+    async fn stop_when_unused(
+        state: &Mutex<PollingState>,
+        channel: &Arc<str>,
+        mut updates: watch::Receiver<()>,
+    ) {
+        loop {
+            let senders = {
+                let mut state = state.lock().await;
+                let Some(reader) = state
+                    .reader
+                    .as_mut()
+                    .filter(|reader| Arc::ptr_eq(&reader.channel, channel))
+                else {
+                    return;
                 };
+                reader.subscriptions.retain(|sub| !sub.tx.is_closed());
+                if reader.subscriptions.is_empty() {
+                    state.reader = None;
+                    return;
+                }
+                reader
+                    .subscriptions
+                    .iter()
+                    .map(|sub| sub.tx.clone())
+                    .collect::<Vec<_>>()
+            };
 
-                let mut pinned_body = Pin::new(resp.body_mut());
-                while let Some(data_chunk_res) = futures::future::poll_fn(|cx| pinned_body.as_mut().poll_frame(cx)).await {
-                    match data_chunk_res.map(|frame| frame.data_ref().map(|bytes| String::from_utf8(bytes.to_vec())).unwrap_or_else(|| Ok(String::new()))) {
-                        Err(err) => log::warn!("Error in received chunk - {err}"),
-                        Ok(Err(err)) => log::warn!("Error parsing string from chunk - {err}"),
-                        Ok(Ok(msg)) => {
-                            for chunk_str in msg.split('\n').filter(|chunk| !chunk.is_empty()) {
-                                match serde_json::from_str::<EventDto>(chunk_str) {
-                                    Ok(evt) => {
-                                        let sub_guard = subscriptions.read().await;
-                                        let mut buf_guard = event_buffer.write().await;
+            tokio::select! {
+                _ = updates.changed() => {}
+                _ = futures::future::join_all(senders.iter().map(UnboundedSender::closed)) => {}
+            }
+        }
+    }
 
-                                        if !buf_guard.contains(&evt.event_id) {
-                                            sub_guard
-                                                .iter()
-                                                .filter(|s| s.stream_id.eq(&evt.stream_id) && s.channel_address.eq(&current_consumer_address))
-                                                .filter(|s| !s.tx.is_closed())
-                                                .for_each(|s| match s.tx.send(evt.clone()) {
-                                                    Ok(_) => log::debug!("Message sent on stream {} listener", evt.stream_id),
-                                                    Err(err) => log::error!("Error sending message to channel - {err}")
-                                                });
-                                            buf_guard.push(evt.event_id);
-                                        }
-                                    }
-                                    Err(err) => log::warn!("Error deserializing chunk - {err}"),
+    async fn poll(uri: Uri, state: &Mutex<PollingState>, channel: &Arc<str>) {
+        let client = Client::builder(TokioExecutor::new())
+            .build::<_, Empty<bytes::Bytes>>(HttpsConnector::new());
+        let mut failures = 0;
+        loop {
+            let mut response = match client.get(uri.clone()).await {
+                Ok(response) if response.status().is_success() => response,
+                Ok(response) => {
+                    let status = response.status();
+                    log::warn!("HTTP {status} reading channel");
+                    if (status == StatusCode::CONFLICT
+                        || status == StatusCode::TOO_MANY_REQUESTS
+                        || status.is_server_error())
+                        && Self::retry(&mut failures).await
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    log::warn!("Error reading channel - {err}");
+                    if Self::retry(&mut failures).await {
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let mut pending = Vec::new();
+            let mut interrupted = false;
+            while let Some(frame) = response.body_mut().frame().await {
+                match frame {
+                    Ok(frame) => {
+                        if let Ok(bytes) = frame.into_data() {
+                            for fragment in bytes.split_inclusive(|byte| *byte == b'\n') {
+                                pending.extend_from_slice(fragment);
+                                if pending.ends_with(b"\n") {
+                                    Self::deliver(&pending, state, channel).await;
+                                    pending.clear();
                                 }
                             }
                         }
                     }
-                }
-                if consumer_address.read().await.as_ref().map(|channel| channel.ne(&current_consumer_address)).unwrap_or(true) {
-                    log::warn!("Channel id changed during polling. Ending poller for channel {current_consumer_address}");
-                    break;
-                } else if subscriptions.read().await.iter().all(|s| !s.tx.is_closed() && s.channel_address.ne(&current_consumer_address)) {
-                    log::debug!("No subscriptions left for channel {current_consumer_address}. Ending poller");
-                    break;
+                    Err(err) => {
+                        log::warn!("Error in received chunk - {err}");
+                        interrupted = true;
+                        break;
+                    }
                 }
             }
-            let mut consumer_addr_guard = consumer_address.write().await;
-            let mut subscriptions_guard = subscriptions.write().await;
-            if consumer_addr_guard.as_ref().map(|c| c.eq(&current_consumer_address)).unwrap_or(false) {
-                *consumer_addr_guard = None;
+            if !interrupted {
+                failures = 0;
+            } else if !Self::retry(&mut failures).await {
+                break;
             }
-            subscriptions_guard.retain(|s| !s.tx.is_closed() && s.channel_address.ne(&current_consumer_address));
-        });
-        Ok(handle)
+        }
+    }
+
+    async fn retry(failures: &mut u32) -> bool {
+        if *failures >= MAX_RETRIES {
+            return false;
+        }
+        tokio::time::sleep(INITIAL_RETRY_DELAY * (1 << *failures)).await;
+        *failures += 1;
+        true
+    }
+
+    async fn deliver(line: &[u8], state: &Mutex<PollingState>, channel: &Arc<str>) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let event: EventDto = match serde_json::from_slice(line) {
+            Ok(event) => event,
+            Err(err) => {
+                log::warn!("Error deserializing event - {err}");
+                return;
+            }
+        };
+        let mut state = state.lock().await;
+        let Some(reader) = state
+            .reader
+            .as_ref()
+            .filter(|reader| Arc::ptr_eq(&reader.channel, channel))
+        else {
+            return;
+        };
+        if state.event_ids.contains(&event.event_id) {
+            return;
+        }
+        for sub in reader
+            .subscriptions
+            .iter()
+            .filter(|sub| sub.stream_id == event.stream_id)
+        {
+            let _ = sub.tx.send(event.clone());
+        }
+        state.event_ids.push(event.event_id);
     }
 }
