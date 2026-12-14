@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Assemble NDJSON records across HTTP frames, including split UTF-8 characters.
+- Retry transient read failures with backoff and close subscriptions when a channel expires. Dropping the last subscription cancels the active request.
+- Keep the event deduplication buffer bounded. A capacity of zero disables deduplication.
+
 ## [0.10.6] 2026-12-14
 
 ### Security
