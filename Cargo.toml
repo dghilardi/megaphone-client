@@ -21,7 +21,7 @@ env_logger = { version = "0.11.2", optional = true }
 log = { version = "0.4.17", optional = true }
 
 thiserror = { version = "2", optional = true }
-tokio = { version = "1.21.2", features = ["rt", "macros"], optional = true }
+tokio = { version = "1.21.2", features = ["rt", "macros", "time"], optional = true }
 tokio-stream = { version = "0.1.14", optional = true }
 futures = { version = "0.3.25", optional = true }
 
@@ -42,4 +42,5 @@ name = "demo-client"
 required-features = ["examples"]
 
 [dev-dependencies]
+tokio = { version = "1.21.2", features = ["io-util", "net"] }
 reqwest = { version = "0.13", features = ["json"] }
