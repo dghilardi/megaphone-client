@@ -31,18 +31,26 @@ struct ChatMessage {
     text: String,
 }
 
-let mut client = MegaphoneClient::new("http://localhost:3000/read", 100);
+// Replace with a call to your backend, which creates the channel and returns its consumer address.
+async fn join_chat_room() -> anyhow::Result<String> {
+    Ok(std::env::var("CONSUMER_ADDRESS")?)
+}
 
-// Ask your backend for a channel, then return its consumer address.
-let mut stream = client
-    .new_unbounded_stream::<_, anyhow::Error, _, ChatMessage>(|_current_channel| async {
-        let consumer_address = join_chat_room().await?;
-        Ok(StreamSpec { channel: consumer_address, streams: vec![String::from("main-chat")] })
-    })
-    .await?;
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut client = MegaphoneClient::new("http://localhost:3000/read", 100);
 
-while let Some(msg) = stream.next().await {
-    println!("{:?}", msg?);
+    let mut stream = client
+        .new_unbounded_stream::<_, anyhow::Error, _, ChatMessage>(|_current_channel| async {
+            let consumer_address = join_chat_room().await?;
+            Ok(StreamSpec { channel: consumer_address, streams: vec![String::from("main-chat")] })
+        })
+        .await?;
+
+    while let Some(msg) = stream.next().await {
+        println!("{:?}", msg?);
+    }
+    Ok(())
 }
 ```
 
