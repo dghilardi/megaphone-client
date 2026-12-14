@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Require `serde_json` 1.0.157 or newer for fixes to JSON deserialization.
+
 ## [0.10.5] 2026-12-01
 
 ### Changed
