@@ -34,7 +34,7 @@ docker run --rm -p 127.0.0.1:3000:3000 \
   -e MEGAPHONE_AGENT=main \
   -e MEGAPHONE_AGENT_WARMUP_SECS=0 \
   -e MEGAPHONE_ALLOW_CONSUMER_WRITE=false \
-  dghila/megaphone:0.11.4
+  dghila/megaphone:0.11.5
 ```
 
 In a second terminal, save this as `src/main.rs` in your Cargo project and run `cargo build` before creating the channel. Unread channels can expire during the first build.
