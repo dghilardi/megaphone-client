@@ -4,12 +4,16 @@ version = "0.10.8"
 edition = "2021"
 
 authors = ["Davide Ghilardi <dghila@d71.dev>"]
-description = "Client library that can be used to subscribe to megaphone channels"
-keywords = [ "http", "client", "megaphone", "async", "cloud" ]
+description = "Async Rust client for reading typed event streams from Megaphone over HTTP."
+keywords = ["http", "long-polling", "streaming", "ndjson", "megaphone"]
 repository = "https://github.com/dghilardi/megaphone-client"
-homepage = "https://dghilardi.github.io/megaphone-website/docs/#sdk-rust"
+homepage = "https://dghilardi.github.io/megaphone-website/"
+documentation = "https://docs.rs/megaphone/"
 license = "MIT"
 readme = "README.md"
+
+[package.metadata.docs.rs]
+features = ["client"]
 
 [dependencies]
 chrono = { version = "0.4.31", features = ["serde"] }

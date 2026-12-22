@@ -12,12 +12,13 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{watch, Mutex};
 
-use crate::client::error::{DelayedResponseError, Error};
+pub use crate::client::error::{DelayedResponseError, Error};
 use crate::client::model::StreamSpec;
 use crate::client::utils::circular_buffer::CircularBuffer;
 use crate::dto::message::EventDto;
 
 mod error;
+/// Request and subscription specification types for [`MegaphoneClient`].
 pub mod model;
 mod utils;
 
@@ -40,12 +41,24 @@ struct PollingState {
     event_ids: CircularBuffer<String>,
 }
 
+/// Async HTTP long-polling client for reading typed event streams from a
+/// Megaphone broker.
+///
+/// A single `MegaphoneClient` maintains at most one active channel reader at a
+/// time and can multiplex multiple logical stream IDs over that channel. When
+/// all active stream subscriptions are dropped, the background polling task
+/// stops and cancels the in-flight HTTP request.
 pub struct MegaphoneClient {
     url: String,
     state: Arc<Mutex<PollingState>>,
 }
 
 impl MegaphoneClient {
+    /// Creates a new client targeting the broker's read base URL (for example,
+    /// `"http://127.0.0.1:3000/read"`).
+    ///
+    /// `buf_len` sets the capacity of the bounded in-memory ring buffer used
+    /// to deduplicate events by `event_id`. Pass `0` to disable deduplication.
     pub fn new(url: &str, buf_len: usize) -> Self {
         Self {
             url: url.to_owned(),
@@ -56,6 +69,23 @@ impl MegaphoneClient {
         }
     }
 
+    /// Reads the channel selected by the initializer and returns a stream of
+    /// deserialized messages for the requested logical stream IDs.
+    ///
+    /// The `initializer` callback receives the currently active consumer
+    /// channel address, if any, and should return a [`StreamSpec`] containing
+    /// the consumer address to read from and the stream IDs to subscribe to.
+    ///
+    /// - If `initializer` returns the same channel address that is already
+    ///   being polled, the new stream subscriptions are attached to the
+    ///   existing reader.
+    /// - Selecting a different channel ends the previous subscriptions.
+    /// - HTTP 409, 429, 5xx and transport errors are retried up to three
+    ///   times after 250 ms, 500 ms and 1 s. A clean poll resets this count.
+    ///   A terminal response or exhausted retries ends the stream without
+    ///   yielding an error item. Run the initializer again to reconnect.
+    /// - Each yielded item is `Result<Message, serde_json::Error>` so
+    ///   deserialization failures can be handled per event.
     pub async fn new_unbounded_stream<Initializer, InitErr, Fut, Message>(
         &mut self,
         initializer: Initializer,
@@ -72,6 +102,13 @@ impl MegaphoneClient {
         Ok(stream)
     }
 
+    /// Subscribes via `initializer` and waits for a single deserialized event,
+    /// then drops the subscription.
+    ///
+    /// Useful for request/response workflows where the backend responds
+    /// asynchronously over a Megaphone channel. Returns an error if
+    /// initialization fails, the channel closes before any matching event
+    /// arrives, or the event body cannot be deserialized into `Message`.
     pub async fn delayed_response<Initializer, InitErr, Fut, Message>(
         &mut self,
         initializer: Initializer,

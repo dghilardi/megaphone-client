@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Re-export `client::Error` and `client::DelayedResponseError` so callers can name and match the client errors.
+
+### Changed
+
+- Refresh README with brand banner, `progress` event quick start (`MEGAPHONE_ALLOW_CONSUMER_WRITE=false`), limitations, and license section.
+- Update Cargo metadata (`description`, `keywords`, `homepage`, `documentation`) and configure docs.rs to build with the `client` feature enabled.
+- Replace the outdated crate-level rustdoc introduction and expand public API documentation.
+
 ## [0.10.8] 2026-12-14
 
 ### Changed
