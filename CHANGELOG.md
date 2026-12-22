@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.9] 2026-12-22
+
 ### Added
 
 - Re-export `client::Error` and `client::DelayedResponseError` so callers can name and match the client errors.
